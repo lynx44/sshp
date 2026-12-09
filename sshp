@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# sshp: drop-in ssh wrapper that reconnects after laptop sleep or network loss.
+#
+#   sshp [any ssh arguments]        e.g.  sshp -t host "zellij a -c main"
+#
+# It reruns the exact same ssh command after the connection dies, so pair it
+# with a remote command that reattaches (zellij a -c / tmux new -A). With a
+# plain shell you'd just get a fresh shell after each reconnect.
+#
+# When ssh exits:
+#   exit 255 (connection lost, or killed after resume) -> reconnect
+#   anything else (you detached / exited the remote)   -> stop
+#   very first attempt never authenticated             -> stop (typo, bad key, host down)
+# Ctrl-C during the "reconnecting" countdown stops it.
+#
+#   SSHP_RESUME_KILL=0   don't drop the connection on wake, rely on keepalives only
+
+set -u
+
+if [[ $# -lt 1 ]]; then
+  sed -n '2,17s/^# \{0,1\}//p' "$0"
+  exit 2
+fi
+
+# Marker files: "connected" is touched by ssh's LocalCommand once auth succeeds,
+# "resumed" by the watchdog when it kills ssh after a suspend.
+rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/sshp.XXXXXX") || exit 1
+connected="$rundir/connected"
+resumed="$rundir/resumed"
+
+watchdog_pid=
+cleanup() {
+  [[ -n $watchdog_pid ]] && kill "$watchdog_pid" 2>/dev/null
+  rm -rf "$rundir"
+}
+trap cleanup EXIT
+trap 'echo; exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Undo whatever a full-screen remote app left enabled when the link died:
+# mouse tracking, focus events, bracketed paste, kitty keyboard, alt screen,
+# hidden cursor, colors.
+reset_terminal() {
+  printf '\e[?1000l\e[?1002l\e[?1003l\e[?1005l\e[?1006l\e[?1015l'
+  printf '\e[?1004l\e[?2004l\e[<u\e[?1049l\e[?25h\e[0m\r'
+  stty sane 2>/dev/null
+}
+
+# Suspend detection: `sleep` runs on the monotonic clock, which stops while the
+# machine is suspended, but `date +%s` is wall-clock. A big gap between the two
+# means we just woke up, so kill the (dead) local ssh now instead of waiting
+# for keepalives. Only our own ssh child is touched; nothing on the server.
+watchdog() {
+  local parent=$1 last now
+  last=$(date +%s)
+  while kill -0 "$parent" 2>/dev/null; do
+    sleep 5
+    now=$(date +%s)
+    if (( now - last > 20 )); then
+      if pkill -TERM -P "$parent" -x ssh 2>/dev/null; then
+        : > "$resumed"
+      fi
+    fi
+    last=$now
+  done
+}
+if [[ ${SSHP_RESUME_KILL:-1} != 0 ]]; then
+  watchdog "$$" &
+  watchdog_pid=$!
+fi
+
+ever_connected=0
+delay=1
+while :; do
+  rm -f "$connected" "$resumed"
+  start=$(date +%s)
+
+  # Our options go first so they take effect (ssh uses the first value it sees).
+  ssh \
+    -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=10 \
+    -o PermitLocalCommand=yes \
+    -o LocalCommand="touch '$connected'" \
+    "$@"
+  rc=$?
+
+  [[ -e $connected ]] && ever_connected=1
+
+  if (( rc != 255 )) && [[ ! -e $resumed ]]; then
+    exit "$rc"    # clean exit / detach
+  fi
+
+  if (( ! ever_connected )); then
+    echo "sshp: could not connect (ssh exit $rc), giving up." >&2
+    exit "$rc"
+  fi
+
+  reset_terminal
+
+  # Reset backoff if the session had been up a while or we killed it on wake.
+  if [[ -e $resumed ]] || (( $(date +%s) - start > 30 )); then
+    delay=1
+  fi
+
+  if [[ -e $resumed ]]; then
+    msg="woke from sleep"
+  elif [[ -e $connected ]]; then
+    msg="connection lost"
+  else
+    msg="still can't reconnect"
+  fi
+
+  for (( i = delay; i > 0; i-- )); do
+    printf '\r\e[K[sshp] %s, reconnecting in %ds (Ctrl-C to quit)' "$msg" "$i"
+    sleep 1
+  done
+  printf '\r\e[K[sshp] reconnecting...\n'
+
+  (( delay = delay * 2 > 30 ? 30 : delay * 2 ))
+done
