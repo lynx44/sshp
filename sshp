@@ -14,13 +14,33 @@
 # Ctrl-C during the "reconnecting" countdown stops it.
 #
 #   SSHP_RESUME_KILL=0   don't drop the connection on wake, rely on keepalives only
+#   SSHP_TITLE=name      tab title to show (default: the ssh host alias)
+#   SSHP_KONSOLE_FORMAT  Konsole tab format to restore on exit (default "%d : %n")
 
 set -u
 
 if [[ $# -lt 1 ]]; then
-  sed -n '2,17s/^# \{0,1\}//p' "$0"
+  sed -n '2,19s/^# \{0,1\}//p' "$0"
   exit 2
 fi
+
+# Tab title. Konsole only labels a tab with the host when `ssh` itself is the
+# foreground program; here it's this script, so set the title ourselves.
+# In Konsole, OSC 30 replaces the tab title format; we put the default format
+# back on exit so automatic titles resume. Elsewhere use the standard OSC 2.
+title=${SSHP_TITLE:-$(ssh -G "$@" 2>/dev/null | awk '$1 == "host" { print $2; exit }')}
+set_title() {
+  [[ -t 1 && -n $title ]] || return 0
+  if [[ -n ${KONSOLE_VERSION:-} ]]; then
+    printf '\e]30;%s\a' "$1"
+  else
+    printf '\e]2;%s\a' "$1"
+  fi
+}
+restore_title() {
+  [[ -t 1 && -n $title && -n ${KONSOLE_VERSION:-} ]] || return 0
+  printf '\e]30;%s\a' "${SSHP_KONSOLE_FORMAT:-%d : %n}"
+}
 
 # Marker files: "connected" is touched by ssh's LocalCommand once auth succeeds,
 # "resumed" by the watchdog when it kills ssh after a suspend.
@@ -31,6 +51,7 @@ resumed="$rundir/resumed"
 watchdog_pid=
 cleanup() {
   [[ -n $watchdog_pid ]] && kill "$watchdog_pid" 2>/dev/null
+  restore_title
   rm -rf "$rundir"
 }
 trap cleanup EXIT
@@ -51,10 +72,12 @@ reset_terminal() {
 # means we just woke up, so kill the (dead) local ssh now instead of waiting
 # for keepalives. Only our own ssh child is touched; nothing on the server.
 watchdog() {
-  local parent=$1 last now
+  local parent=$1 last now sleeper=
+  trap '[[ -n $sleeper ]] && kill "$sleeper" 2>/dev/null; exit 0' TERM
   last=$(date +%s)
   while kill -0 "$parent" 2>/dev/null; do
-    sleep 5
+    sleep 5 & sleeper=$!
+    wait "$sleeper"
     now=$(date +%s)
     if (( now - last > 20 )); then
       if pkill -TERM -P "$parent" -x ssh 2>/dev/null; then
@@ -74,6 +97,7 @@ delay=1
 while :; do
   rm -f "$connected" "$resumed"
   start=$(date +%s)
+  set_title "$title"
 
   # Our options go first so they take effect (ssh uses the first value it sees).
   ssh \
