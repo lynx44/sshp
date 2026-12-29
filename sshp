@@ -14,27 +14,35 @@
 # Ctrl-C during the "reconnecting" countdown stops it.
 #
 #   SSHP_RESUME_KILL=0   don't drop the connection on wake, rely on keepalives only
-#   SSHP_TITLE=name      tab title to show (default: the ssh host alias)
+#   SSHP_TITLE=name      host name for the tab title (default: the ssh host alias)
+#   SSHP_KONSOLE_TAB     Konsole tab format while connected (default "{host} %w";
+#                        {host} = SSHP_TITLE, %w = title the remote app sets,
+#                        e.g. zellij's "session | pane title")
 #   SSHP_KONSOLE_FORMAT  Konsole tab format to restore on exit (default "%d : %n")
 
 set -u
 
 if [[ $# -lt 1 ]]; then
-  sed -n '2,19s/^# \{0,1\}//p' "$0"
+  sed -n '2,22s/^# \{0,1\}//p' "$0"
   exit 2
 fi
 
 # Tab title. Konsole only labels a tab with the host when `ssh` itself is the
 # foreground program; here it's this script, so set the title ourselves.
 # In Konsole, OSC 30 replaces the tab title format; we put the default format
-# back on exit so automatic titles resume. Elsewhere use the standard OSC 2.
+# back on exit so automatic titles resume. The format can include %w, the
+# title the remote side sets (zellij sends "session | pane title"), so it is
+# blanked first to drop the local prompt's leftover title. Elsewhere use the
+# standard OSC 2.
 title=${SSHP_TITLE:-$(ssh -G "$@" 2>/dev/null | awk '$1 == "host" { print $2; exit }')}
+konsole_tab=${SSHP_KONSOLE_TAB:-"{host} %w"}
+konsole_tab=${konsole_tab//\{host\}/$title}
 set_title() {
   [[ -t 1 && -n $title ]] || return 0
   if [[ -n ${KONSOLE_VERSION:-} ]]; then
-    printf '\e]30;%s\a' "$1"
+    printf '\e]2;\a\e]30;%s\a' "$konsole_tab"
   else
-    printf '\e]2;%s\a' "$1"
+    printf '\e]2;%s\a' "$title"
   fi
 }
 restore_title() {
@@ -97,7 +105,7 @@ delay=1
 while :; do
   rm -f "$connected" "$resumed"
   start=$(date +%s)
-  set_title "$title"
+  set_title
 
   # Our options go first so they take effect (ssh uses the first value it sees).
   ssh \
