@@ -19,7 +19,7 @@
 #                        put the active zellij tab of this session in the title
 #                        (zellij itself doesn't resend titles on tab switch)
 #   SSHP_KONSOLE_TAB     Konsole tab format while connected. {host} = SSHP_TITLE,
-#                        {tab} = active zellij tab, %w = title the remote app
+#                        {tab} = your zellij tab, %w = title the remote app
 #                        sets. Default "{host} {tab}" with SSHP_ZELLIJ_SESSION,
 #                        else "{host} %w".
 #   SSHP_KONSOLE_FORMAT  Konsole tab format to restore on exit (default "%d : %n")
@@ -123,18 +123,20 @@ if [[ ${SSHP_RESUME_KILL:-1} != 0 ]]; then
 fi
 
 # Zellij tab tracking: zellij only sends a terminal title when the focused
-# pane's title changes, not when you switch tabs. So ask it for the active tab
+# pane's title changes, not when you switch tabs. So ask it for your tab
 # about once a second, over the main ssh connection (shared via its control
 # socket, no extra login), and set the title ourselves when it changes.
-active_tab_of() {
+# `current-tab-info` run from outside the session answers for the last client
+# that typed a key, which is you (stale clients left over from connections
+# that died in sleep never type). Right after a reconnect the title may be off
+# until your first keypress.
+tab_name_of() {
   python3 -c '
 import json, sys
 try:
-    tabs = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-names = [t.get("name", "") for t in tabs if t.get("active")]
-print(names[0] if names else "")'
+    print(json.load(sys.stdin).get("name", ""))
+except (ValueError, AttributeError):
+    sys.exit(1)'
 }
 tabwatch() {
   local parent=$1 sleeper= json tab last=
@@ -143,9 +145,9 @@ tabwatch() {
     if [[ -S $ctl ]]; then
       json=$(ssh -S "$ctl" -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=5 \
                -o RemoteCommand=none -o RequestTTY=no -o LogLevel=QUIET \
-               "$host_alias" "zellij --session $zellij_session action list-tabs --json" \
+               "$host_alias" "zellij --session $zellij_session action current-tab-info --json" \
                </dev/null 2>/dev/null)
-      if tab=$(active_tab_of <<<"$json") && [[ -n $tab && $tab != "$last" ]]; then
+      if tab=$(tab_name_of <<<"$json") && [[ -n $tab && $tab != "$last" ]]; then
         last=$tab
         printf '%s' "$tab" > "$tabfile"
         set_title
