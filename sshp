@@ -15,15 +15,19 @@
 #
 #   SSHP_RESUME_KILL=0   don't drop the connection on wake, rely on keepalives only
 #   SSHP_TITLE=name      host name for the tab title (default: the ssh host alias)
-#   SSHP_KONSOLE_TAB     Konsole tab format while connected (default "{host} %w";
-#                        {host} = SSHP_TITLE, %w = title the remote app sets,
-#                        e.g. zellij's "session | pane title")
+#   SSHP_ZELLIJ_SESSION=name
+#                        put the active zellij tab of this session in the title
+#                        (zellij itself doesn't resend titles on tab switch)
+#   SSHP_KONSOLE_TAB     Konsole tab format while connected. {host} = SSHP_TITLE,
+#                        {tab} = active zellij tab, %w = title the remote app
+#                        sets. Default "{host} {tab}" with SSHP_ZELLIJ_SESSION,
+#                        else "{host} %w".
 #   SSHP_KONSOLE_FORMAT  Konsole tab format to restore on exit (default "%d : %n")
 
 set -u
 
 if [[ $# -lt 1 ]]; then
-  sed -n '2,22s/^# \{0,1\}//p' "$0"
+  sed -n '2,26s/^# \{0,1\}//p' "$0"
   exit 2
 fi
 
@@ -34,15 +38,30 @@ fi
 # title the remote side sets (zellij sends "session | pane title"), so it is
 # blanked first to drop the local prompt's leftover title. Elsewhere use the
 # standard OSC 2.
-title=${SSHP_TITLE:-$(ssh -G "$@" 2>/dev/null | awk '$1 == "host" { print $2; exit }')}
-konsole_tab=${SSHP_KONSOLE_TAB:-"{host} %w"}
+host_alias=$(ssh -G "$@" 2>/dev/null | awk '$1 == "host" { print $2; exit }')
+title=${SSHP_TITLE:-$host_alias}
+zellij_session=${SSHP_ZELLIJ_SESSION:-}
+if [[ -n $zellij_session ]] && ! command -v python3 >/dev/null; then
+  zellij_session=    # needed to read zellij's JSON
+fi
+if [[ -n $zellij_session ]]; then
+  konsole_tab=${SSHP_KONSOLE_TAB:-"{host} {tab}"}
+else
+  konsole_tab=${SSHP_KONSOLE_TAB:-"{host} %w"}
+fi
 konsole_tab=${konsole_tab//\{host\}/$title}
+# set_title [blank]: "blank" also clears the leftover local title (%w).
+# The active zellij tab comes from $tabfile, written by tabwatch below.
 set_title() {
   [[ -t 1 && -n $title ]] || return 0
+  local active_tab=
+  [[ -f ${tabfile:-} ]] && active_tab=$(<"$tabfile")
+  local t=${konsole_tab//\{tab\}/$active_tab}
   if [[ -n ${KONSOLE_VERSION:-} ]]; then
-    printf '\e]2;\a\e]30;%s\a' "$konsole_tab"
+    [[ ${1:-} == blank ]] && printf '\e]2;\a'
+    printf '\e]30;%s\a' "$t"
   else
-    printf '\e]2;%s\a' "$title"
+    printf '\e]2;%s\a' "$title${active_tab:+ $active_tab}"
   fi
 }
 restore_title() {
@@ -55,10 +74,13 @@ restore_title() {
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/sshp.XXXXXX") || exit 1
 connected="$rundir/connected"
 resumed="$rundir/resumed"
+ctl="$rundir/ctl"      # ssh connection-sharing socket, for zellij tab polling
+tabfile="$rundir/tab"  # active zellij tab name
 
-watchdog_pid=
+watchdog_pid= tabwatch_pid=
 cleanup() {
   [[ -n $watchdog_pid ]] && kill "$watchdog_pid" 2>/dev/null
+  [[ -n $tabwatch_pid ]] && kill "$tabwatch_pid" 2>/dev/null
   restore_title
   rm -rf "$rundir"
 }
@@ -100,12 +122,52 @@ if [[ ${SSHP_RESUME_KILL:-1} != 0 ]]; then
   watchdog_pid=$!
 fi
 
+# Zellij tab tracking: zellij only sends a terminal title when the focused
+# pane's title changes, not when you switch tabs. So ask it for the active tab
+# about once a second, over the main ssh connection (shared via its control
+# socket, no extra login), and set the title ourselves when it changes.
+active_tab_of() {
+  python3 -c '
+import json, sys
+try:
+    tabs = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+names = [t.get("name", "") for t in tabs if t.get("active")]
+print(names[0] if names else "")'
+}
+tabwatch() {
+  local parent=$1 sleeper= json tab last=
+  trap '[[ -n $sleeper ]] && kill "$sleeper" 2>/dev/null; exit 0' TERM
+  while kill -0 "$parent" 2>/dev/null; do
+    if [[ -S $ctl ]]; then
+      json=$(ssh -S "$ctl" -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=5 \
+               -o RemoteCommand=none -o RequestTTY=no -o LogLevel=QUIET \
+               "$host_alias" "zellij --session $zellij_session action list-tabs --json" \
+               </dev/null 2>/dev/null)
+      if tab=$(active_tab_of <<<"$json") && [[ -n $tab && $tab != "$last" ]]; then
+        last=$tab
+        printf '%s' "$tab" > "$tabfile"
+        set_title
+      fi
+    fi
+    sleep 1 & sleeper=$!
+    wait "$sleeper"
+  done
+}
+share_opts=()
+if [[ -n $zellij_session && -n $host_alias ]]; then
+  share_opts=(-o ControlMaster=yes -o ControlPath="$ctl" -o ControlPersist=no)
+  tabwatch "$$" &
+  tabwatch_pid=$!
+fi
+
 ever_connected=0
 delay=1
 while :; do
   rm -f "$connected" "$resumed"
   start=$(date +%s)
-  set_title
+  set_title blank
 
   # Our options go first so they take effect (ssh uses the first value it sees).
   ssh \
@@ -114,6 +176,7 @@ while :; do
     -o ConnectTimeout=10 \
     -o PermitLocalCommand=yes \
     -o LocalCommand="touch '$connected'" \
+    "${share_opts[@]}" \
     "$@"
   rc=$?
 
